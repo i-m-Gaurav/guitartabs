@@ -2174,23 +2174,86 @@
     });
   }
 
-  /** Downscale and re-encode the photo as JPEG so it uploads quickly. */
-  async function photoToDataUrl(file) {
+  /** Downscale the photo onto a canvas (white behind transparent PNGs). */
+  async function photoToCanvas(file) {
     const img = await loadImage(file);
-    let scale = Math.min(1, OCR_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const scale = Math.min(1, OCR_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
+  /** JPEG data URL small enough for the server's request limit. */
+  function canvasToDataUrl(canvas) {
+    let c = canvas;
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff'; // transparent PNGs → white paper
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const url = canvas.toDataURL('image/jpeg', 0.88);
+      const url = c.toDataURL('image/jpeg', 0.88);
       if (url.length <= OCR_MAX_CHARS) return url;
-      scale *= 0.75;
+      const smaller = document.createElement('canvas');
+      smaller.width = Math.round(c.width * 0.75);
+      smaller.height = Math.round(c.height * 0.75);
+      smaller.getContext('2d').drawImage(c, 0, 0, smaller.width, smaller.height);
+      c = smaller;
     }
     throw new Error('That photo is too large to upload.');
+  }
+
+  function grayToCanvas({ width, height, gray }) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    const img = ctx.createImageData(width, height);
+    for (let i = 0, j = 0; i < gray.length; i += 1, j += 4) {
+      img.data[j] = img.data[j + 1] = img.data[j + 2] = gray[i];
+      img.data[j + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    return canvas;
+  }
+
+  /**
+   * Prepare what to send. When the tab lines are found in the photo (TabLayout,
+   * public/tab-layout.js), send a "strip sheet": each string line straightened into its
+   * own labelled strip, which the model reads far more reliably than the raw photo.
+   * Otherwise send the photo itself.
+   */
+  function preparePhoto(canvas) {
+    let layout = null;
+    if (window.TabLayout) {
+      try {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        layout = window.TabLayout.analyze(ctx.getImageData(0, 0, canvas.width, canvas.height));
+        if (layout.systems.length) {
+          const sheet = window.TabLayout.buildSheet(layout);
+          if (sheet) return { layout, body: { image: canvasToDataUrl(grayToCanvas(sheet)), mode: 'strips', systems: layout.systems.length } };
+        }
+      } catch (err) {
+        console.warn('[tabvault] photo analysis failed, sending the whole photo', err);
+        layout = null;
+      }
+    }
+    return { layout, body: { image: canvasToDataUrl(canvas) } };
+  }
+
+  /** Notes in playing order: positions measured in the photo, text read by the model. */
+  function scannedNotes(data, layout) {
+    const TL = window.TabLayout;
+    if (TL && Array.isArray(data.systems) && data.systems.length) {
+      try {
+        const strips = data.mode === 'strips' && layout;
+        const res = TL.merge(layout, data.systems, { strips });
+        if (res.notes.length) return res.notes;
+      } catch (err) {
+        console.warn('[tabvault] could not merge scan with photo layout', err);
+      }
+    }
+    return Array.isArray(data.notes) ? data.notes : [];
   }
 
   async function scanPhoto(file) {
@@ -2200,14 +2263,16 @@
     setScanBusy(true);
     announce('Reading the tab from your photo. This can take up to a minute.');
     try {
-      const image = await photoToDataUrl(file);
+      const canvas = await photoToCanvas(file);
+      await new Promise((r) => setTimeout(r, 30)); // let the busy state paint before the analysis
+      const { layout, body } = preparePhoto(canvas);
       let res;
       try {
         res = await fetch(OCR_URL, {
           method: 'POST',
           cache: 'no-store',
           headers: { 'Content-Type': 'application/json', 'X-TabVault-Key': encodeURIComponent(Sync.key()) },
-          body: JSON.stringify({ image }),
+          body: JSON.stringify(body),
         });
       } catch (_) {
         throw new Error('Scanning a photo needs an internet connection — you appear to be offline.');
@@ -2221,7 +2286,7 @@
       if (!isJson && res.status === 404) throw new Error('Photo scanning needs the TabVault server (npm run dev or the deployed site).');
       if (!res.ok || !data) throw new Error((data && data.error) || `Server error (${res.status})`);
       if (state.editor !== ed) { toast('The photo was read, but you left the editor — scan it again to add the notes.', 'info', { duration: 6000 }); return; }
-      applyScan(data);
+      applyScan({ ...data, notes: scannedNotes(data, layout) });
     } catch (err) {
       toast(err.message || 'Could not read that photo.', 'error', { duration: 8000 });
     } finally {

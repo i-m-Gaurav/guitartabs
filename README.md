@@ -29,13 +29,25 @@ Netlify also works: it detects Next.js automatically; set the same two environme
 
 ## Scan a tab from a photo
 
-In the song editor, **Scan tab photo** lets you take or upload a photo of a tab. The server sends it to a free
-vision model on [OpenRouter](https://openrouter.ai) (`OPENROUTER_API_KEY`), and the notes it reads, including
-techniques like `2h4`, `5b7` and `3~` and section labels like *Intro*, are added to the end of the song. The song
-name and artist are filled in too if they're printed on the page. Free models make mistakes, so check the notes
-against the photo and fix them in the editor (the toast has an **Undo**). A scan usually takes 20–40 seconds.
+In the song editor, **Scan tab photo** lets you take or upload a photo of a tab. Its notes (with techniques like
+`2h4`, `5b7`, `3~` and section labels like *Intro*) are added to the end of the song, and the song name / artist
+are filled in if they are printed on the page. Check the notes against the photo and fix any mistakes in the
+editor — the toast has an **Undo**. A scan usually takes 20–40 seconds.
 
-The models tried, in order, are set in `lib/ocr.js`; override them with `OCR_MODELS` (comma-separated).
+How it works:
+
+1. **In the browser** (`public/tab-layout.js`) the photo is analysed: it is de-skewed, every tab system and each
+   of its six string lines is found and followed across the page (so tilted / slightly warped photos work), bar
+   lines are detected, and the exact x-position of every number on every line is measured.
+2. Each string line is then straightened into its own labelled strip (`1e`, `1B` … `2E`) and the strips are sent
+   as one image to a free vision model on [OpenRouter](https://openrouter.ai) (`OPENROUTER_API_KEY`), which only
+   has to read the numbers on each strip from left to right — no confusing strings, no tilted lines.
+3. The model's numbers are matched to the positions measured in step 1, and the **playing order comes from those
+   measured positions**, not from the model's guess. Stacked notes are played low string → high string.
+
+If no tab lines are found (e.g. a handwritten tab), the whole photo is sent instead and the order comes from the
+model's text. The models tried are set in `lib/ocr.js`; override them with `OCR_MODELS` (comma-separated).
+OpenRouter's free tier allows about 50 free-model requests per day (one per scan).
 
 ## Run locally
 
@@ -54,6 +66,7 @@ npm run dev            # http://localhost:3000
 | `public/index.html`, `public/style.css`, `public/script.js` | The app (served at `/`) |
 | `app/api/songs/route.js` | API route: `GET` / `PUT /api/songs` |
 | `lib/songs.js` | MongoDB access, password check, validation, error messages |
-| `app/api/ocr/route.js`, `lib/ocr.js` | `POST /api/ocr`: photo → tab notes via OpenRouter |
+| `public/tab-layout.js` | Photo analysis: finds string lines / notes, builds the strip sheet, merges the model's text |
+| `app/api/ocr/route.js`, `lib/ocr.js` | `POST /api/ocr`: sends the image to OpenRouter and parses the answer |
 | `next.config.mjs` | Serves `public/index.html` at `/` |
 | `.env.example` | Environment variable template |
