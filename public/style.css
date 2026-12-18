@@ -586,6 +586,10 @@ textarea.input { resize: vertical; min-height: 88px; line-height: 1.5; }
 /* Interactive tab grid (editor) */
 .grid-card .card-head { align-items: flex-end; }
 .grid-tip { font-size: 13px; color: var(--muted); }
+.grid-head-side { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
+.scan-btn.is-busy { cursor: progress; opacity: 0.85; }
+.spinner { width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; display: inline-block; animation: spin 0.8s linear infinite; flex: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .show-touch-inline { display: none; }
 
 .tab-grid {
@@ -716,8 +720,6 @@ textarea.input { resize: vertical; min-height: 88px; line-height: 1.5; }
 .kbd-head { font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin: 4px 0 8px; }
 .kbd-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 14px; color: var(--text-2); }
 .kbd-row span:first-child { display: flex; gap: 4px; flex-shrink: 0; }
-.danger-zone { border-color: rgba(240, 82, 79, 0.3); }
-.danger-zone .card-title { color: var(--danger); }
 
 /* ---------- Practice mode ---------- */
 .practice {

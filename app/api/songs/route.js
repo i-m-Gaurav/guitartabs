@@ -1,10 +1,9 @@
 // TabVault songs API — https://<your-site>/api/songs
 //   GET                      -> { songs: [...], serverTime }
 //   PUT    { songs: [...] }  -> upsert songs by id
-//   DELETE { ids: [...] }    -> delete songs by id
 
 import { NextResponse } from 'next/server';
-import { isAuthorized, parseJson, listSongs, saveSongs, deleteSongs, describeError } from '../../../lib/songs';
+import { isAuthorized, parseJson, listSongs, saveSongs, describeError } from '../../../lib/songs';
 
 export const runtime = 'nodejs';        // the MongoDB driver needs Node, not the Edge runtime
 export const dynamic = 'force-dynamic'; // never cache or pre-render this route
@@ -33,8 +32,4 @@ export function GET(request) {
 
 export function PUT(request) {
   return handle(request, async () => ({ saved: await saveSongs(parseJson(await request.text())) }));
-}
-
-export function DELETE(request) {
-  return handle(request, async () => ({ deleted: await deleteSongs(parseJson(await request.text())) }));
 }

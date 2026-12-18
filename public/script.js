@@ -29,7 +29,6 @@
     draft: 'tabvault.draft.v1',
     settings: 'tabvault.settings.v1',
     lastSync: 'tabvault.lastSync.v1',
-    pendingDeletes: 'tabvault.pendingDeletes.v1',
     apiKey: 'tabvault.apiKey.v1',
   };
 
@@ -276,6 +275,7 @@
     undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
     insert: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M12 8v8M8 12h8"/>',
     end: '<path d="m6 17 5-5-5-5M13 17l5-5-5-5"/>',
+    camera: '<path d="M14.5 4h-5L7.5 7H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-3.5Z"/><circle cx="12" cy="13" r="3.5"/>',
     sparkle: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
   };
 
@@ -470,17 +470,6 @@
       });
     },
 
-    remove(id) {
-      return this.commit((list) => {
-        const i = list.findIndex((s) => s.id === id);
-        if (i >= 0) list.splice(i, 1);
-      });
-    },
-
-    replaceAll(songs) {
-      return this.commit((list) => { list.length = 0; list.push(...songs); });
-    },
-
     /** Record that a song was opened (doesn't change updatedAt). */
     touch(id) {
       const s = this.get(id);
@@ -568,7 +557,6 @@
     lastSync: 0,         // client time of the last successful pull + merge
     lastPullAt: 0,
     upserts: new Set(),  // song ids waiting to be uploaded
-    deletes: new Set(),  // song ids waiting to be deleted on the server (persisted)
     chain: Promise.resolve(),
     timer: null,
     retryTimer: null,
@@ -578,7 +566,7 @@
 
     init() {
       this.lastSync = Number(lsGet(KEYS.lastSync)) || 0;
-      try { (JSON.parse(lsGet(KEYS.pendingDeletes) || '[]') || []).forEach((id) => this.deletes.add(String(id))); } catch (_) { /* ignore */ }
+      lsRemove('tabvault.pendingDeletes.v1'); // left over from when the app could delete songs
       if (!this.available) { this.setStatus('local'); return; }
       this.pull();
       window.addEventListener('online', () => this.pull());
@@ -620,25 +608,13 @@
     /** Called by Store.commit with the library before and after a change. */
     trackChanges(prev, next) {
       const before = new Map(prev.map((s) => [s.id, s]));
-      const after = new Set();
-      next.forEach((s) => {
-        after.add(s.id);
-        if (before.get(s.id) !== s) { this.upserts.add(s.id); this.deletes.delete(s.id); }
-      });
-      prev.forEach((s) => {
-        if (!after.has(s.id)) { this.deletes.add(s.id); this.upserts.delete(s.id); }
-      });
-      this.saveDeletes();
+      next.forEach((s) => { if (before.get(s.id) !== s) this.upserts.add(s.id); });
       this.schedule();
     },
 
     queueUpsert(id) {
       this.upserts.add(id);
       this.schedule();
-    },
-
-    saveDeletes() {
-      try { lsSet(KEYS.pendingDeletes, JSON.stringify([...this.deletes])); } catch (_) { /* ignore */ }
     },
 
     schedule() {
@@ -650,17 +626,11 @@
     /** Upload queued changes. */
     async flush() {
       if (!this.available || this.status === 'locked' || this.status === 'local' && this.lastPullAt) return;
-      const dels = [...this.deletes];
       const ups = [...this.upserts].map((id) => Store.get(id)).filter(Boolean);
-      if (!dels.length && !ups.length) return;
+      if (!ups.length) return;
       this.upserts.clear();
       this.setStatus('syncing');
       try {
-        if (dels.length) {
-          await this.request('DELETE', { ids: dels });
-          dels.forEach((id) => this.deletes.delete(id));
-          this.saveDeletes();
-        }
         for (let i = 0; i < ups.length; i += 200) await this.request('PUT', { songs: ups.slice(i, i + 200) });
         this.setStatus('synced');
         this.errorShown = false;
@@ -683,12 +653,6 @@
       this.lastPullAt = startedAt;
       this.setStatus('syncing');
       try {
-        if (this.deletes.size) {
-          const dels = [...this.deletes];
-          await this.request('DELETE', { ids: dels });
-          dels.forEach((id) => this.deletes.delete(id));
-          this.saveDeletes();
-        }
         const data = await this.request('GET');
         const server = (data && Array.isArray(data.songs) ? data.songs : []).map((s) => normalizeSong(s)).filter(Boolean);
         const changed = this.merge(server);
@@ -706,7 +670,7 @@
     /**
      * Merge server songs into the local library. The newest version of each song wins.
      * A song only on this device is uploaded if it was changed since the last sync,
-     * otherwise it was deleted on another device and is removed here too.
+     * otherwise it was deleted from the database and is removed here too.
      */
     merge(server) {
       const t = (v) => (v ? new Date(v).getTime() || 0 : 0);
@@ -725,9 +689,9 @@
           merged.push(local); // new on this device (or edited offline) → upload
           this.upserts.add(local.id);
         }
-        // else: deleted on another device → drop it here as well
+        // else: deleted from the database → drop it here as well
       });
-      remote.forEach((r) => { if (!this.deletes.has(r.id)) merged.push(r); });
+      remote.forEach((r) => merged.push(r));
 
       const sig = (list) => list.map((s) => `${s.id}@${s.updatedAt}@${s.lastOpenedAt || ''}`).sort().join('|');
       const changed = sig(merged) !== sig(Store.all());
@@ -1402,7 +1366,6 @@
           <button type="button" class="btn primary sm" data-action="open-song" data-id="${id}">${icon('play')} Play / View</button>
           <button type="button" class="btn sm" data-action="edit-song" data-id="${id}">${icon('edit')} Edit</button>
           <button type="button" class="icon-btn subtle" data-action="duplicate-song" data-id="${id}" aria-label="Duplicate ${esc(s.title)}" title="Duplicate">${icon('copy')}</button>
-          <button type="button" class="icon-btn subtle danger" data-action="delete-song" data-id="${id}" aria-label="Delete ${esc(s.title)}" title="Delete">${icon('trash')}</button>
         </div>
       </article>`;
   }
@@ -1557,14 +1520,6 @@
             ${shortcut(['/'], 'Search songs')}
           </div>
         </div>
-      </section>
-
-      <section class="card settings-card danger-zone">
-        <h2 class="card-title">Danger zone</h2>
-        <div class="setting-row">
-          <div><strong>Delete all songs</strong><p class="muted small">Permanently removes every song and tab from this browser.</p></div>
-          <button type="button" class="btn danger-ghost" data-action="clear-all" ${Store.all().length ? '' : 'disabled'}>${icon('trash')} Delete everything</button>
-        </div>
       </section>`;
   }
 
@@ -1640,7 +1595,6 @@
           <div class="detail-actions-row">
             <button type="button" class="btn ghost sm" data-action="copy-text" data-id="${id}" ${song.tabs.length ? '' : 'disabled'}>${icon('clipboard')} Copy as text</button>
             <button type="button" class="btn ghost sm" data-action="duplicate-song" data-id="${id}">${icon('copy')} Duplicate</button>
-            <button type="button" class="btn danger-ghost sm" data-action="delete-song" data-id="${id}">${icon('trash')} Delete</button>
           </div>
         </div>
       </header>
@@ -2193,6 +2147,142 @@
     afterEdit();
   }
 
+  /* ---------- Scan a photo of tabs (OCR) ---------- */
+  const OCR_URL = 'api/ocr';
+  const OCR_MAX_SIDE = 2000;           // px — enough to read small fret numbers
+  const OCR_MAX_CHARS = 3500000;       // keep the upload under the server's 4 MB limit
+  let ocrBusy = false;
+
+  function scanButton() {
+    return `<button type="button" class="btn sm scan-btn${ocrBusy ? ' is-busy' : ''}" data-action="scan-photo" ${ocrBusy ? 'aria-disabled="true"' : ''} title="Take or upload a photo of a tab — its notes are added to this song">
+      ${ocrBusy ? '<span class="spinner" aria-hidden="true"></span> Reading photo…' : `${icon('camera')} Scan tab photo`}</button>`;
+  }
+
+  function setScanBusy(busy) {
+    ocrBusy = busy;
+    const btn = $('[data-action="scan-photo"]');
+    if (btn) btn.outerHTML = scanButton();
+  }
+
+  function loadImage(file) {
+    return new Promise((resolve, reject) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('That image could not be opened. Try a JPEG or PNG photo.')); };
+      img.src = url;
+    });
+  }
+
+  /** Downscale and re-encode the photo as JPEG so it uploads quickly. */
+  async function photoToDataUrl(file) {
+    const img = await loadImage(file);
+    let scale = Math.min(1, OCR_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; // transparent PNGs → white paper
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const url = canvas.toDataURL('image/jpeg', 0.88);
+      if (url.length <= OCR_MAX_CHARS) return url;
+      scale *= 0.75;
+    }
+    throw new Error('That photo is too large to upload.');
+  }
+
+  async function scanPhoto(file) {
+    const ed = state.editor;
+    if (!ed || !file || ocrBusy) return;
+    if (file.type && !/^image\//.test(file.type)) { toast('Please choose an image file.', 'error'); return; }
+    setScanBusy(true);
+    announce('Reading the tab from your photo. This can take up to a minute.');
+    try {
+      const image = await photoToDataUrl(file);
+      let res;
+      try {
+        res = await fetch(OCR_URL, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json', 'X-TabVault-Key': encodeURIComponent(Sync.key()) },
+          body: JSON.stringify({ image }),
+        });
+      } catch (_) {
+        throw new Error('Scanning a photo needs an internet connection — you appear to be offline.');
+      }
+      if (res.status === 401) {
+        promptForPassword();
+        throw new Error('Enter your app password, then scan the photo again.');
+      }
+      const isJson = (res.headers.get('content-type') || '').includes('application/json');
+      const data = isJson ? await res.json().catch(() => null) : null;
+      if (!isJson && res.status === 404) throw new Error('Photo scanning needs the TabVault server (npm run dev or the deployed site).');
+      if (!res.ok || !data) throw new Error((data && data.error) || `Server error (${res.status})`);
+      if (state.editor !== ed) { toast('The photo was read, but you left the editor — scan it again to add the notes.', 'info', { duration: 6000 }); return; }
+      applyScan(data);
+    } catch (err) {
+      toast(err.message || 'Could not read that photo.', 'error', { duration: 8000 });
+    } finally {
+      setScanBusy(false);
+    }
+  }
+
+  /** Append the notes read from a photo to the song being edited. */
+  function applyScan(data) {
+    const ed = state.editor;
+    const scanned = [];
+    (Array.isArray(data.notes) ? data.notes : []).forEach((n) => {
+      if (!n || !DISPLAY_STRINGS.includes(n.string)) return;
+      let v = parseNoteText(n.note);
+      if (!v.ok) { // keep the fret even if the technique part is garbled
+        const m = String(n.note || '').match(/^\d{1,2}/);
+        v = m ? parseNoteText(m[0]) : v;
+      }
+      if (!v.ok) return;
+      const section = cleanStr(n.section, 60);
+      scanned.push({ id: uid('t_'), step: 0, string: n.string, fret: v.fret, moves: v.moves, instruction: '', section, sectionBreak: !!section });
+    });
+    if (!scanned.length) { toast('No tab notes could be read from that photo. Try a sharper, straight-on photo.', 'error', { duration: 7000 }); return; }
+
+    pushHistory();
+    const first = ed.song.tabs.length;
+    if (first > 0 && !startsSection(scanned[0])) scanned[0].sectionBreak = true; // keep the scan in its own section
+    ed.song.tabs.push(...scanned);
+    ed.pendingAt = ed.song.tabs.length;
+    ed.pendingBreak = false;
+    ed.col = first;
+    ed.str = scanned[0].string;
+    resetTyping();
+
+    // Fill in the song name / artist if the photo had them and the fields are empty.
+    let filled = false;
+    ['title', 'artist'].forEach((k) => {
+      const v = cleanStr(data[k], 120);
+      if (!v || (ed.song[k] || '').trim()) return;
+      ed.song[k] = v;
+      filled = true;
+      const input = $(`[data-field="${k}"]`);
+      if (input) input.value = v;
+    });
+    if (filled) {
+      const h = $('#editor-title');
+      if (h) h.textContent = ed.song.title || 'Untitled song';
+      const sum = $('#details-summary');
+      if (sum) sum.textContent = detailsSummary(ed.song);
+    }
+
+    afterEdit();
+    const cell = $('#tab-grid .tg-cell.is-cursor');
+    if (cell) cell.scrollIntoView({ block: 'center', inline: 'nearest' });
+    toast(`Added ${plural(scanned.length, 'note')} from the photo — compare with the photo and fix any mistakes.`, 'success', {
+      duration: 10000,
+      actionLabel: 'Undo',
+      onAction: () => { if (state.editor === ed) undo(); },
+    });
+  }
+
   /* ---------- Rendering ---------- */
   function gridPerLine(width) {
     const colW = window.innerWidth < 720 ? 38 : 44;
@@ -2555,7 +2645,10 @@
       <section class="card grid-card" aria-label="Tab editor">
         <div class="card-head">
           <div><h2 class="card-title">Tab</h2><p class="muted small" id="grid-count"></p></div>
-          <p class="grid-tip"><span class="hide-touch">Click any spot on a string, then type the fret number</span><span class="show-touch-inline">Tap a spot on a string, then tap a fret below</span></p>
+          <div class="grid-head-side">
+            <p class="grid-tip"><span class="hide-touch">Click any spot on a string, then type the fret number</span><span class="show-touch-inline">Tap a spot on a string, then tap a fret below</span></p>
+            ${scanButton()}
+          </div>
         </div>
         <div id="tab-grid" class="tab-grid" tabindex="0" data-action="tg-grid" aria-label="Tab editor. Click a position on a string and type a fret number. Arrow keys move the cursor."></div>
         <div id="tg-panel" class="tg-panel"></div>
@@ -2879,31 +2972,6 @@
   /* =========================================================
    * 11. Song actions
    * ======================================================= */
-  async function deleteSong(id) {
-    const s = Store.get(id);
-    if (!s) return;
-    const ok = await confirmDialog({
-      title: 'Delete this song?',
-      message: `<strong>${esc(s.title)}</strong>${s.artist ? ` by ${esc(s.artist)}` : ''} and its ${plural(s.tabs.length, 'tab')} will be permanently removed from your library.`,
-      confirmLabel: 'Delete song',
-    });
-    if (!ok) return;
-    const backup = clone(s);
-    if (!Store.remove(id)) return;
-    toast(`“${s.title}” deleted`, 'success', {
-      actionLabel: 'Undo',
-      onAction: () => {
-        if (Store.get(backup.id)) return;
-        if (Store.commit((list) => list.push(backup))) {
-          toast('Song restored', 'success');
-          if (currentRoute && ['songs', 'dashboard', 'recent', 'settings'].includes(currentRoute.name)) render({ keepScroll: true });
-        }
-      },
-    });
-    if (currentRoute.name === 'song') location.hash = '#/songs';
-    else render({ keepScroll: true });
-  }
-
   function duplicateSong(id) {
     const s = Store.get(id);
     if (!s) return;
@@ -3027,58 +3095,24 @@
         <p>Found <strong>${plural(result.songs.length, 'valid song')}</strong> with ${plural(tabCount, 'tab')}.</p>
         ${result.skipped ? `<p class="text-warn">${result.skipped} ${result.skipped === 1 ? 'entry' : 'entries'} without a valid title will be skipped.</p>` : ''}
         ${result.droppedTabs ? `<p class="text-warn">${plural(result.droppedTabs, 'tab')} with an invalid string or fret will be skipped.</p>` : ''}
-        ${existing.length ? `<p><strong>Merge</strong> adds these to your ${plural(existing.length, 'current song')}${overlap ? ` (${overlap} with matching IDs will be updated)` : ''}. <strong>Replace</strong> deletes your current library first.</p>` : ''}`;
-      const actions = existing.length
-        ? [
-          { label: 'Cancel', value: null, variant: 'ghost' },
-          { label: 'Replace library', value: 'replace', variant: 'danger-ghost' },
-          { label: 'Merge', value: 'merge', variant: 'primary' },
-        ]
-        : [{ label: 'Cancel', value: null, variant: 'ghost' }, { label: 'Import', value: 'merge', variant: 'primary' }];
-      const choice = await openModal({ title: 'Import songs', body, actions });
+        ${existing.length ? `<p>These will be added to your ${plural(existing.length, 'current song')}${overlap ? ` (${overlap} with matching IDs will be updated)` : ''}.</p>` : ''}`;
+      const choice = await openModal({
+        title: 'Import songs',
+        body,
+        actions: [{ label: 'Cancel', value: null, variant: 'ghost' }, { label: 'Import', value: 'merge', variant: 'primary' }],
+      });
       if (!choice) return;
 
-      if (choice === 'replace') {
-        const sure = await confirmDialog({
-          title: 'Replace your whole library?',
-          message: `Your current ${plural(existing.length, 'song')} will be deleted and replaced with ${plural(result.songs.length, 'song')} from the file. Consider exporting a backup first.`,
-          confirmLabel: 'Replace library',
+      const ok = Store.commit((list) => {
+        result.songs.forEach((s) => {
+          const i = list.findIndex((x) => x.id === s.id);
+          if (i >= 0) list[i] = s; else list.push(s);
         });
-        if (!sure) return;
-        if (Store.replaceAll(result.songs)) toast(`Library replaced · ${plural(result.songs.length, 'song')} imported`, 'success');
-      } else {
-        const ok = Store.commit((list) => {
-          result.songs.forEach((s) => {
-            const i = list.findIndex((x) => x.id === s.id);
-            if (i >= 0) list[i] = s; else list.push(s);
-          });
-        });
-        if (ok) toast(`Imported ${plural(result.songs.length, 'song')}`, 'success');
-      }
+      });
+      if (ok) toast(`Imported ${plural(result.songs.length, 'song')}`, 'success');
       render({ keepScroll: true });
     };
     reader.readAsText(file);
-  }
-
-  async function clearAll() {
-    const n = Store.all().length;
-    if (!n) return;
-    const choice = await openModal({
-      title: 'Delete everything?',
-      body: `<p>This permanently deletes all <strong>${plural(n, 'song')}</strong> from this browser. This cannot be undone.</p><p class="muted">Tip: export a backup first so you can restore later.</p>`,
-      actions: [
-        { label: 'Cancel', value: null, variant: 'ghost' },
-        { label: 'Export backup', value: 'export', variant: 'ghost' },
-        { label: 'Delete everything', value: 'delete', variant: 'danger' },
-      ],
-    });
-    if (choice === 'export') { exportData(); return; }
-    if (choice !== 'delete') return;
-    if (Store.replaceAll([])) {
-      state.detail.songId = null;
-      toast('All songs deleted', 'success');
-      render({ keepScroll: true });
-    }
   }
 
   /* =========================================================
@@ -3089,7 +3123,6 @@
     'open-song': (el) => go(`#/song/${encodeURIComponent(el.dataset.id)}`),
     'edit-song': (el) => go(`#/edit/${encodeURIComponent(el.dataset.id)}?details=1`),
     'duplicate-song': (el) => duplicateSong(el.dataset.id),
-    'delete-song': (el) => deleteSong(el.dataset.id),
     'load-example': () => loadExample(),
     'discard-draft': async () => {
       const ok = await confirmDialog({ title: 'Discard draft?', message: 'Your unsaved song progress will be deleted.', confirmLabel: 'Discard' });
@@ -3110,7 +3143,6 @@
     // data
     export: () => exportData(),
     import: () => $('#import-file').click(),
-    'clear-all': () => clearAll(),
     'sync-now': () => {
       Sync.promptDismissed = false;
       Sync.errorShown = false;
@@ -3202,6 +3234,7 @@
     'tg-undo': () => { undo(); focusGrid(); },
     'tg-insert': () => { insertBefore(); focusGrid(); },
     'tg-delete': () => { deleteAtCursor(); focusGrid(); },
+    'scan-photo': () => { if (!ocrBusy) $('#ocr-file').click(); },
     'editor-save': () => editorSave('open'),
     'editor-cancel': () => editorCancel(),
 
@@ -3260,6 +3293,7 @@
     const t = e.target;
     if (t.matches('[data-tg-break]') && state.editor) { setSectionBreak(t.checked); return; }
     if (t.id === 'import-file') { importFile(t.files && t.files[0]); t.value = ''; return; }
+    if (t.id === 'ocr-file') { scanPhoto(t.files && t.files[0]); t.value = ''; return; }
     if (t.matches('[data-field]') && state.editor) { onDetailField(t); return; }
     if (t.id === 'filter-difficulty') { state.filters.difficulty = t.value; renderSongResults(); return; }
     if (t.id === 'sort-select') { state.settings.sort = t.value; Settings.save(); renderSongResults(); return; }
