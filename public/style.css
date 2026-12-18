@@ -666,6 +666,30 @@ textarea.input { resize: vertical; min-height: 88px; line-height: 1.5; }
 }
 @keyframes caret { 50% { opacity: 0; } }
 .tg-fill .tg-cell { opacity: 0.55; }
+
+/* Dragging notes */
+.tg-cell.has-fret { cursor: grab; touch-action: none; }
+.tab-grid.is-dragging, .tab-grid.is-dragging .tg-cell { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+.tg-cell.drag-src .tg-note { opacity: 0.3; }
+.tg-col.drop-col { background: rgba(245, 165, 36, 0.09); border-radius: 8px; position: relative; }
+.tg-cell.drop-cell::after {
+  content: ""; position: absolute; inset: 2px 3px; pointer-events: none;
+  border: 2px dashed var(--accent); border-radius: 8px;
+}
+.tg-col.drop-before::before, .tg-col.drop-after::before {
+  content: ""; position: absolute; top: 4px; bottom: 4px; width: 3px; border-radius: 2px;
+  background: var(--accent); box-shadow: 0 0 10px rgba(245, 165, 36, 0.6); z-index: 2;
+}
+.tg-col.drop-before::before { left: -2px; }
+.tg-col.drop-after::before { right: -2px; }
+.tg-ghost {
+  position: fixed; z-index: 1000; pointer-events: none;
+  transform: translate(-50%, -130%);
+  padding: 3px 9px; border-radius: 7px;
+  background: var(--accent); color: var(--accent-ink);
+  font-weight: 800; font-size: 15px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
 .tg-end { width: 10px; }
 .tg-end .tg-cell { cursor: default; border-right: 2px solid var(--border-strong); }
 .tg-end .tg-cell:hover::before { display: none; }

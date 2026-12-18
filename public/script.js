@@ -1506,7 +1506,8 @@
             ${shortcut(['Shift', '↑ ↓'], 'Move the note to another string')}
             ${shortcut(['Shift', 'Enter'], 'New section (or N)')}
             ${shortcut(['Del'], 'Delete step')}
-            ${shortcut(['I'], 'Insert empty step before')}
+            ${shortcut(['Space'], 'Make room: shift this note and the rest forward (or I)')}
+            ${shortcut(['Drag'], 'Drag a number to another step or string')}
             ${shortcut(['Ctrl', 'Z'], 'Undo')}
             ${shortcut(['Ctrl', 'S'], 'Save song')}
           </div>
@@ -2134,6 +2135,159 @@
     announce('Empty step inserted — type a fret');
   }
 
+  /** Space: open an empty step at the cursor — this note and everything after it move one step forward. */
+  function spaceShift() {
+    const ed = state.editor;
+    if (tabIndexAt(ed.col) != null) { insertBefore(); return; }
+    if (ed.pendingAt !== ed.song.tabs.length) {
+      toast('Type a fret, or drag a note into the empty step.', 'info', { duration: 2200 });
+    }
+  }
+
+  /* ---------- Drag a note to another step / string ---------- */
+  let drag = null;
+  let swallowClick = false;
+
+  /** Where a dragged note would land: { col, str, end } from the cell under the pointer. */
+  function dropTargetAt(x, y) {
+    const el = document.elementFromPoint(x, y);
+    const cell = el && el.closest && el.closest('#tab-grid .tg-cell[data-col]');
+    if (!cell) return null;
+    return { col: Number(cell.dataset.col), str: cell.dataset.str, end: !!cell.closest('.tg-fill'), cell };
+  }
+
+  function clearDropMarks() {
+    $$('#tab-grid .drop-cell, #tab-grid .drop-col, #tab-grid .drop-before, #tab-grid .drop-after').forEach((x) => x.classList.remove('drop-cell', 'drop-col', 'drop-before', 'drop-after'));
+  }
+
+  function showDropTarget(t) {
+    clearDropMarks();
+    if (!t) return;
+    t.cell.classList.add('drop-cell');
+    const colEl = t.cell.closest('.tg-col');
+    if (!colEl) return;
+    colEl.classList.add('drop-col');
+    const j = t.end ? null : tabIndexAt(t.col);
+    // On another note's column: show which side the notes will slide to make room.
+    if (j != null && j !== drag.i) colEl.classList.add(j < drag.i ? 'drop-before' : 'drop-after');
+  }
+
+  function onGridPointerDown(e) {
+    if (e.button !== 0 || !state.editor || drag) return;
+    const cell = e.target.closest && e.target.closest('#tab-grid .tg-cell.has-fret[data-col]');
+    if (!cell || cell.closest('.tg-fill')) return;
+    const i = tabIndexAt(Number(cell.dataset.col));
+    if (i == null) return;
+    drag = { i, x: e.clientX, y: e.clientY, id: e.pointerId, active: false, ghost: null, target: null };
+  }
+
+  function onGridPointerMove(e) {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (!drag.active) {
+      if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+      drag.active = true;
+      const tab = state.editor.song.tabs[drag.i];
+      drag.ghost = document.createElement('div');
+      drag.ghost.className = 'tg-ghost';
+      drag.ghost.textContent = tabToken(tab);
+      document.body.appendChild(drag.ghost);
+      const grid = $('#tab-grid');
+      if (grid) grid.classList.add('is-dragging');
+      const src = $(`#tab-grid .tg-cell.has-fret[data-col="${tabColOf(drag.i)}"]`);
+      if (src) src.classList.add('drag-src');
+    }
+    e.preventDefault();
+    drag.ghost.style.left = `${e.clientX}px`;
+    drag.ghost.style.top = `${e.clientY}px`;
+    drag.target = dropTargetAt(e.clientX, e.clientY);
+    showDropTarget(drag.target);
+    // Scroll the page when dragging near the top / bottom edge.
+    if (e.clientY < 70) window.scrollBy(0, -14);
+    else if (e.clientY > window.innerHeight - 70) window.scrollBy(0, 14);
+  }
+
+  function endDrag(e, cancelled) {
+    if (!drag || (e && e.pointerId !== drag.id)) return;
+    const d = drag;
+    drag = null;
+    if (!d.active) return; // a plain click — handled as usual
+    if (d.ghost) d.ghost.remove();
+    clearDropMarks();
+    $$('#tab-grid .drag-src').forEach((x) => x.classList.remove('drag-src'));
+    const grid = $('#tab-grid');
+    if (grid) grid.classList.remove('is-dragging');
+    swallowClick = true; // the click that follows the drop must not move the cursor
+    setTimeout(() => { swallowClick = false; }, 0);
+    if (!cancelled && d.target && state.editor) dropNote(d.i, d.target);
+    focusGrid();
+  }
+
+  /** Grid column that shows tab index i. */
+  function tabColOf(i) {
+    return i < state.editor.pendingAt ? i : i + 1;
+  }
+
+  /**
+   * Move note `src` to the column / string it was dropped on. It takes that column and
+   * the other notes slide over to make room — nothing is overwritten or deleted.
+   */
+  function dropNote(src, target) {
+    const ed = state.editor;
+    const tabs = ed.song.tabs;
+    const note = tabs[src];
+    if (!note || !DISPLAY_STRINGS.includes(target.str)) return;
+    const j = target.end ? null : tabIndexAt(target.col);
+
+    // Same column: only the string changes.
+    if (j === src) {
+      if (note.string === target.str) return;
+      pushHistory();
+      note.string = target.str;
+      ed.col = target.col;
+      ed.str = target.str;
+      resetTyping();
+      afterEdit();
+      announce(`Moved ${tabToken(note)} to the ${stringLabels(ed.song)[target.str]} string`);
+      return;
+    }
+
+    const toEnd = target.end || (j == null && ed.pendingAt === tabs.length);
+    let dest;
+    if (toEnd) dest = tabs.length - 1;
+    else if (j == null) dest = src < ed.pendingAt ? ed.pendingAt - 1 : ed.pendingAt; // the empty step
+    else dest = j;
+
+    pushHistory();
+    // A section keeps starting where it did: hand the moved note's section start to the next note.
+    if (startsSection(note)) {
+      const next = tabs[src + 1];
+      if (next && !startsSection(next)) { next.section = note.section || ''; next.sectionBreak = true; }
+      note.section = '';
+      note.sectionBreak = false;
+    }
+    tabs.splice(src, 1);
+    dest = clamp(dest, 0, tabs.length);
+    tabs.splice(dest, 0, note);
+    note.string = target.str;
+
+    // Dropped (leftwards) onto the first note of a section: it becomes that section's first note.
+    const after = tabs[dest + 1];
+    if (j != null && dest < src && after && startsSection(after) && dest > 0) {
+      note.section = after.section;
+      note.sectionBreak = true;
+      after.section = '';
+      after.sectionBreak = false;
+    }
+    if (toEnd && ed.pendingBreak && tabs.length > 1) { note.sectionBreak = true; ed.pendingBreak = false; }
+
+    ed.pendingAt = tabs.length;
+    ed.col = dest;
+    ed.str = target.str;
+    resetTyping();
+    afterEdit();
+    announce(`Moved ${tabToken(note)} to step ${dest + 1}`);
+  }
+
   function undo() {
     const ed = state.editor;
     const snap = ed.history.pop();
@@ -2455,7 +2609,7 @@
         <button type="button" class="btn icon-btn" data-action="tg-move" data-delta="1" ${ed.col >= n ? 'disabled' : ''} aria-label="Next step" title="Next step (→ or Enter)">${icon('chevR')}</button>
         <div class="tg-panel-actions">
           <button type="button" class="icon-btn subtle" data-action="tg-undo" ${ed.history.length ? '' : 'disabled'} aria-label="Undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
-          <button type="button" class="icon-btn subtle" data-action="tg-insert" ${t ? '' : 'disabled'} aria-label="Insert step before" title="Insert an empty step before this one (I)">${icon('insert')}</button>
+          <button type="button" class="icon-btn subtle" data-action="tg-insert" ${t ? '' : 'disabled'} aria-label="Insert step before" title="Make room: shift this note and everything after it one step forward (Space or I)">${icon('insert')}</button>
           <button type="button" class="icon-btn subtle danger" data-action="tg-delete" ${t ? '' : 'disabled'} aria-label="Delete step" title="Delete this step (Del)">${icon('trash')}</button>
         </div>
       </div>
@@ -2496,8 +2650,8 @@
       </div>
       <p class="shortcut-hint hide-touch">
         Click a string, type the fret · <kbd>h</kbd> <kbd>p</kbd> <kbd>/</kbd> <kbd>\\</kbd> <kbd>b</kbd> <kbd>r</kbd> <kbd>~</kbd> technique, then the fret it goes to (3 h 5 p 4 → 3h5p4) · <kbd>Backspace</kbd> undo last part ·
-        <kbd>←</kbd> <kbd>→</kbd> step · <kbd>↑</kbd> <kbd>↓</kbd> string · <kbd>Shift</kbd>+<kbd>↑</kbd><kbd>↓</kbd> move note ·
-        <kbd>Enter</kbd> next · <kbd>Shift</kbd>+<kbd>Enter</kbd> / <kbd>N</kbd> new section · <kbd>Del</kbd> delete · <kbd>I</kbd> insert · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Ctrl</kbd>+<kbd>S</kbd> save
+        Drag a number to move it · <kbd>←</kbd> <kbd>→</kbd> step · <kbd>↑</kbd> <kbd>↓</kbd> string · <kbd>Shift</kbd>+<kbd>↑</kbd><kbd>↓</kbd> move note ·
+        <kbd>Enter</kbd> next · <kbd>Shift</kbd>+<kbd>Enter</kbd> / <kbd>N</kbd> new section · <kbd>Del</kbd> delete · <kbd>Space</kbd> make room (shift notes forward) · <kbd>Ctrl</kbd>+<kbd>Z</kbd> undo · <kbd>Ctrl</kbd>+<kbd>S</kbd> save
       </p>`;
   }
 
@@ -2711,7 +2865,7 @@
         <div class="card-head">
           <div><h2 class="card-title">Tab</h2><p class="muted small" id="grid-count"></p></div>
           <div class="grid-head-side">
-            <p class="grid-tip"><span class="hide-touch">Click any spot on a string, then type the fret number</span><span class="show-touch-inline">Tap a spot on a string, then tap a fret below</span></p>
+            <p class="grid-tip"><span class="hide-touch">Click a spot on a string and type the fret · drag a number to move it</span><span class="show-touch-inline">Tap a spot, then a fret below · drag a number to move it</span></p>
             ${scanButton()}
           </div>
         </div>
@@ -2879,7 +3033,8 @@
       case 'ArrowLeft': e.preventDefault(); moveTo(ed.col - 1); break;
       case 'Enter': e.preventDefault(); if (e.shiftKey) startNewSection(); else moveTo(ed.col + 1); break;
       case 'n': case 'N': e.preventDefault(); startNewSection(); break;
-      case 'ArrowRight': case ' ': e.preventDefault(); moveTo(ed.col + 1); break;
+      case 'ArrowRight': e.preventDefault(); moveTo(ed.col + 1); break;
+      case ' ': e.preventDefault(); spaceShift(); break;
       case 'ArrowUp': e.preventDefault(); if (e.shiftKey) moveNoteString(-1); else moveString(-1); break;
       case 'ArrowDown': e.preventDefault(); if (e.shiftKey) moveNoteString(1); else moveString(1); break;
       case 'Backspace': e.preventDefault(); backspace(); break;
@@ -3317,6 +3472,7 @@
   };
 
   function onClick(e) {
+    if (swallowClick) { swallowClick = false; e.preventDefault(); return; }
     const el = e.target.closest('[data-action]');
     if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return;
     const fn = actions[el.dataset.action];
@@ -3431,6 +3587,10 @@
     }
 
     document.addEventListener('click', onClick);
+    document.addEventListener('pointerdown', onGridPointerDown);
+    document.addEventListener('pointermove', onGridPointerMove, { passive: false });
+    document.addEventListener('pointerup', (e) => endDrag(e, false));
+    document.addEventListener('pointercancel', (e) => endDrag(e, true));
     document.addEventListener('input', onInput);
     document.addEventListener('change', onChange);
     document.addEventListener('keydown', onKeyDown);
